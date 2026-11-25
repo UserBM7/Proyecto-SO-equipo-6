@@ -55,6 +55,9 @@ struct Simulador {
     int reloj;// tiempo simulado de CPU
     int procesos_atendidos;// procesos 
     bool salir;// true = el usuario presiono Q o ESC
+
+    int direccion_primer_split;
+    bool primer_split_hecho;
 };
 
 // PROTOTIPOS
@@ -74,7 +77,7 @@ void ejecutarCiclo(Simulador &simulador);
 int buscarBloqueDeProceso(Simulador &simulador, int id_proceso);
 void imprimirBloque(Simulador &simulador, Bloque bloque);
 void imprimirProceso(Simulador &simulador, int indice_proceso);
-void imprimirMemoria(Simulador &simulador);
+void imprimirMemoria(Simulador &simulador, int buddy1 = -1, int buddy2 = -1);
 void imprimirColaRoundRobin(Simulador &simulador);
 void imprimirEstadisticas(Simulador &simulador);
 void esperarSiguienteCiclo(Simulador &simulador);
@@ -184,6 +187,9 @@ void inicializarSimulador(Simulador &simulador, Configuracion configuracion) {
     simulador.reloj = 0;
     simulador.procesos_atendidos = 0;
     simulador.salir = false;
+
+    simulador.direccion_primer_split = -1;
+    simulador.primer_split_hecho = false;
 }
 
 // Crea un proceso aleatorio y lo guarda. Devuelve su POSICION en el vector
@@ -271,10 +277,22 @@ bool asignarBuddy(Simulador &simulador, Proceso &proceso) {
     while (simulador.memoria[posicion_elegida].tamano > tamano_necesario) {
         Bloque actual = simulador.memoria[posicion_elegida];
         int mitad = actual.tamano / 2;
+
+        // Guardar la direccion del primer split de toda la simulacion
+        if (!simulador.primer_split_hecho) {
+            simulador.direccion_primer_split = actual.direccion + mitad;
+            simulador.primer_split_hecho = true;
+        }
+
         Bloque izquierdo = {actual.direccion, mitad, 0};
         Bloque derecho = {actual.direccion + mitad, mitad, 0};
-        simulador.memoria[posicion_elegida] = izquierdo;// mitad izquierda reemplaza al bloque
-        simulador.memoria.insert(simulador.memoria.begin() + posicion_elegida + 1, derecho);// mitad derecha va justo despues
+
+        simulador.memoria[posicion_elegida] = izquierdo;
+
+        simulador.memoria.insert(
+            simulador.memoria.begin() + posicion_elegida + 1,
+            derecho
+        );
     }
     // Ya tiene el tamano justo y lo marcamos com ocupado 
     simulador.memoria[posicion_elegida].id_proceso = proceso.id;
@@ -322,32 +340,54 @@ bool condensarHuecos(Simulador &simulador) {
 
 bool fusionarBuddies(Simulador &simulador, int posicion_bloque) {
     bool hubo_fusion = false;
+    bool impresion_hecha = false;
+
     while (true) {
         Bloque actual = simulador.memoria[posicion_bloque];
+
         if (actual.tamano == simulador.configuracion.memoria_total_kb) {
             break;
         }
+
         int direccion_buddy = actual.direccion ^ actual.tamano;
         int posicion_buddy = -1;
+
         for (int i = 0; i < (int)simulador.memoria.size(); i++) {
-            if (simulador.memoria[i].direccion == direccion_buddy && simulador.memoria[i].tamano == actual.tamano) {
+            if (simulador.memoria[i].direccion == direccion_buddy &&
+                simulador.memoria[i].tamano == actual.tamano) {
                 posicion_buddy = i;
                 break;
             }
         }
+
         if (posicion_buddy == -1) {
-            break;// no hay bloque con esa direccion Y ese tamano
+            break;
         }
+
         if (simulador.memoria[posicion_buddy].id_proceso != 0) {
-            break;// el buddy esta ocupado por un proceso
+            break;
         }
-        // Ambos libres y del mismo tamaño se fusionan en el de la izquierda
-        int posicion_izquierda = posicion_bloque < posicion_buddy ? posicion_bloque : posicion_buddy;
+
+        // Imprimir una sola vez, antes de comenzar las fusiones
+        if (!impresion_hecha) {
+            printf("Fusionando buddies:\n");
+            imprimirMemoria(simulador, posicion_bloque, posicion_buddy);
+            impresion_hecha = true;
+        }
+
+        int posicion_izquierda =
+            posicion_bloque < posicion_buddy ? posicion_bloque : posicion_buddy;
+
         simulador.memoria[posicion_izquierda].tamano = actual.tamano * 2;
-        simulador.memoria.erase(simulador.memoria.begin() + posicion_izquierda + 1);// desaparece el de la derecha
-        posicion_bloque = posicion_izquierda;// seguir intentando con el bloque ya fusionado
+
+        simulador.memoria.erase(
+            simulador.memoria.begin() + posicion_izquierda + 1
+        );
+
+        posicion_bloque = posicion_izquierda;
         hubo_fusion = true;
     }
+
     return hubo_fusion;
 }
 
@@ -388,17 +428,25 @@ void atenderRoundRobin(Simulador &simulador) {
     imprimirProceso(simulador, indice);
     printf("\n");
     int posicion = liberarMemoria(simulador, proceso.id);
-    imprimirMemoria(simulador);// el bloque ya aparece como hueco [0,tamano,0]
 
-    bool hubo_cambio;
     if (simulador.configuracion.algoritmo == PEOR_AJUSTE) {
-        hubo_cambio = condensarHuecos(simulador);
-    } else {
-        hubo_cambio = fusionarBuddies(simulador, posicion);
-    }
-    if (hubo_cambio) {
-        printf("Condensando huecos\n");
+
+        bool hubo_cambio = condensarHuecos(simulador);
+
+        if (hubo_cambio) {
+            printf("Condensando huecos\n");
+        }
+
         imprimirMemoria(simulador);
+
+    } else {
+
+        bool hubo_fusion = fusionarBuddies(simulador, posicion);
+
+        // Si no hubo fusión, imprimimos la memoria normalmente
+        if (!hubo_fusion) {
+            imprimirMemoria(simulador);
+        }
     }
 }
 
@@ -447,10 +495,65 @@ void imprimirProceso(Simulador &simulador, int indice_proceso) {
 }
 
 // Imprime toda la memoria, bloque por bloque en una sola linea
-void imprimirMemoria(Simulador &simulador) {
+void imprimirMemoria(Simulador &simulador, int buddy1, int buddy2) {
+
+    bool esBuddy = simulador.configuracion.algoritmo == BUDDY_SYSTEM;
+
+    HANDLE consola = GetStdHandle(STD_OUTPUT_HANDLE);
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    GetConsoleScreenBufferInfo(consola, &info);
+    WORD color_original = info.wAttributes;
+
+    // Delimitador inicial solamente para Buddy System
+    if (esBuddy && simulador.primer_split_hecho)
+        printf("I ");
+
+    bool arroba_impresa = false;
+
     for (int i = 0; i < (int)simulador.memoria.size(); i++) {
-        imprimirBloque(simulador, simulador.memoria[i]);
+
+        Bloque &bloque = simulador.memoria[i];
+
+        // Imprimir el primer split
+        if (esBuddy &&
+            simulador.primer_split_hecho &&
+            !arroba_impresa &&
+            bloque.direccion == simulador.direccion_primer_split) {
+
+            SetConsoleTextAttribute(consola, color_original);
+            printf(" @ ");
+            arroba_impresa = true;
+        }
+
+        // Resaltar los buddies que se van a fusionar
+        if (esBuddy && (i == buddy1 || i == buddy2)) {
+            SetConsoleTextAttribute(consola,
+                FOREGROUND_GREEN | FOREGROUND_INTENSITY);
+        } else {
+            SetConsoleTextAttribute(consola, color_original);
+        }
+
+        imprimirBloque(simulador, bloque);
+
+        // Si la frontera del primer split quedó dentro de un bloque fusionado
+        if (esBuddy &&
+            simulador.primer_split_hecho &&
+            !arroba_impresa &&
+            bloque.direccion < simulador.direccion_primer_split &&
+            bloque.direccion + bloque.tamano > simulador.direccion_primer_split) {
+
+            SetConsoleTextAttribute(consola, color_original);
+            printf(" @ ");
+            arroba_impresa = true;
+        }
     }
+
+    SetConsoleTextAttribute(consola, color_original);
+
+    // Delimitador final solamente para Buddy System
+    if (esBuddy && simulador.primer_split_hecho)
+        printf(" D");
+
     printf("\n");
 }
 
