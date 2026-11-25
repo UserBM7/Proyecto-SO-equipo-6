@@ -430,20 +430,14 @@ void atenderRoundRobin(Simulador &simulador) {
     int posicion = liberarMemoria(simulador, proceso.id);
 
     if (simulador.configuracion.algoritmo == PEOR_AJUSTE) {
-
         bool hubo_cambio = condensarHuecos(simulador);
 
         if (hubo_cambio) {
             printf("Condensando huecos\n");
         }
-
         imprimirMemoria(simulador);
-
     } else {
-
         bool hubo_fusion = fusionarBuddies(simulador, posicion);
-
-        // Si no hubo fusión, imprimimos la memoria normalmente
         if (!hubo_fusion) {
             imprimirMemoria(simulador);
         }
@@ -455,22 +449,42 @@ void ejecutarCiclo(Simulador &simulador) {
     printf("\n");
 
     int indice;
-    if (simulador.indice_en_espera != -1) {
+    bool estaba_pendiente = simulador.indice_en_espera != -1;
+    if (estaba_pendiente) {
         // Si un proceso no cupo antes, NO se crea uno nuevo: se reintenta el mismo.
         indice = simulador.indice_en_espera;
     } else {
         indice = generarProceso(simulador);
     }
 
+    //se pone de color rojo cuando no cabe y se mantiene ahi, se hace verde hasta que quepa
+    HANDLE consola = GetStdHandle(STD_OUTPUT_HANDLE);
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    GetConsoleScreenBufferInfo(consola, &info);
+    WORD color_original = info.wAttributes;
+
     if (colocarEnMemoria(simulador, indice)) {
         simulador.indice_en_espera = -1;// ya nadie espera
         simulador.cola_round_robin.push_back(indice);// entra a la cola del CPU
         printf("Entra Proceso ");
+        if (estaba_pendiente) {
+            fflush(stdout);
+            SetConsoleTextAttribute(consola, FOREGROUND_GREEN | FOREGROUND_INTENSITY);
+        }
         imprimirProceso(simulador, indice);
+        fflush(stdout);
+        SetConsoleTextAttribute(consola, color_original);
         printf("\n");
         imprimirMemoria(simulador);
     } else {
         simulador.indice_en_espera = indice;// se queda esperando memoria
+        fflush(stdout);
+        SetConsoleTextAttribute(consola, FOREGROUND_RED | FOREGROUND_INTENSITY);
+        printf("Pendiente ");
+        imprimirProceso(simulador, indice);
+        printf("\n");
+        fflush(stdout);
+        SetConsoleTextAttribute(consola, color_original);
     }
 
     atenderRoundRobin(simulador);
@@ -497,14 +511,19 @@ void imprimirProceso(Simulador &simulador, int indice_proceso) {
 // Imprime toda la memoria, bloque por bloque en una sola linea
 void imprimirMemoria(Simulador &simulador, int buddy1, int buddy2) {
 
-    bool esBuddy = simulador.configuracion.algoritmo == BUDDY_SYSTEM;
+    bool memoriaCompletamenteLibre =
+        simulador.memoria.size() == 1 &&
+        simulador.memoria[0].id_proceso == 0 &&
+        simulador.memoria[0].tamano == simulador.configuracion.memoria_total_kb;
+
+    bool esBuddy = (simulador.configuracion.algoritmo == BUDDY_SYSTEM) && !memoriaCompletamenteLibre;
 
     HANDLE consola = GetStdHandle(STD_OUTPUT_HANDLE);
     CONSOLE_SCREEN_BUFFER_INFO info;
     GetConsoleScreenBufferInfo(consola, &info);
     WORD color_original = info.wAttributes;
 
-    // Delimitador inicial solamente para Buddy System
+    // Delimitador inicial solamente para Buddy System cuando hay bloques/divisiones activas
     if (esBuddy && simulador.primer_split_hecho)
         printf("I ");
 
@@ -550,7 +569,7 @@ void imprimirMemoria(Simulador &simulador, int buddy1, int buddy2) {
 
     SetConsoleTextAttribute(consola, color_original);
 
-    // Delimitador final solamente para Buddy System
+    // Delimitador final solamente para Buddy System cuando hay bloques/divisiones activas
     if (esBuddy && simulador.primer_split_hecho)
         printf(" D");
 
