@@ -75,7 +75,7 @@ bool fusionarBuddies(Simulador &simulador, int posicion_bloque);
 void atenderRoundRobin(Simulador &simulador);
 void ejecutarCiclo(Simulador &simulador);
 int buscarBloqueDeProceso(Simulador &simulador, int id_proceso);
-void imprimirBloque(Simulador &simulador, Bloque bloque);
+void imprimirBloque(Simulador &simulador, Bloque bloque, bool resaltado = false);
 void imprimirProceso(Simulador &simulador, int indice_proceso);
 void imprimirMemoria(Simulador &simulador, int buddy1 = -1, int buddy2 = -1);
 void imprimirColaRoundRobin(Simulador &simulador);
@@ -430,14 +430,20 @@ void atenderRoundRobin(Simulador &simulador) {
     int posicion = liberarMemoria(simulador, proceso.id);
 
     if (simulador.configuracion.algoritmo == PEOR_AJUSTE) {
+
         bool hubo_cambio = condensarHuecos(simulador);
 
         if (hubo_cambio) {
             printf("Condensando huecos\n");
         }
+
         imprimirMemoria(simulador);
+
     } else {
+
         bool hubo_fusion = fusionarBuddies(simulador, posicion);
+
+        // Si no hubo fusión, imprimimos la memoria normalmente
         if (!hubo_fusion) {
             imprimirMemoria(simulador);
         }
@@ -493,13 +499,16 @@ void ejecutarCiclo(Simulador &simulador) {
 // implementacion de la impresion de los bloques 
 
 // Formato  [Id,tamano,cuanto]   hueco: [0,tamano,0]
-void imprimirBloque(Simulador &simulador, Bloque bloque) {
+void imprimirBloque(Simulador &simulador, Bloque bloque, bool resaltado) {
     if (bloque.id_proceso == 0) {
+        // verde si es un buddy que se va a fusionar, amarillo si es un hueco normal
+        cout << (resaltado ? "\033[92m" : "\033[33m");
         printf("[0,%d,0]", bloque.tamano);
+        cout << "\033[0m";
         return;
     }
-    int cuanto = simulador.procesos[bloque.id_proceso - 1].cuanto_restante;// id - 1 = posicion en el vector
-    printf("[%d,%d,%d]", bloque.id_proceso, bloque.tamano, cuanto);
+    Proceso &proceso = simulador.procesos[bloque.id_proceso - 1];// id - 1 = posicion en el vector
+    printf("[%d,%d,%d]", bloque.id_proceso, proceso.tamano_pedido, proceso.cuanto_restante);
 }
 
 // Formato de proceso: [Id,tamano pedido,cuanto] 
@@ -511,20 +520,21 @@ void imprimirProceso(Simulador &simulador, int indice_proceso) {
 // Imprime toda la memoria, bloque por bloque en una sola linea
 void imprimirMemoria(Simulador &simulador, int buddy1, int buddy2) {
 
-    bool memoriaCompletamenteLibre =
-        simulador.memoria.size() == 1 &&
-        simulador.memoria[0].id_proceso == 0 &&
-        simulador.memoria[0].tamano == simulador.configuracion.memoria_total_kb;
+    bool esBuddy = simulador.configuracion.algoritmo == BUDDY_SYSTEM;
 
-    bool esBuddy = (simulador.configuracion.algoritmo == BUDDY_SYSTEM) && !memoriaCompletamenteLibre;
+    // La memoria solo esta dividida si hay mas de un bloque.
+    // Si es un solo bloque (libre u ocupado), no se imprimen I, @ ni D
+    bool memoria_dividida = esBuddy &&
+                            simulador.primer_split_hecho &&
+                            simulador.memoria.size() > 1;
 
     HANDLE consola = GetStdHandle(STD_OUTPUT_HANDLE);
     CONSOLE_SCREEN_BUFFER_INFO info;
     GetConsoleScreenBufferInfo(consola, &info);
     WORD color_original = info.wAttributes;
 
-    // Delimitador inicial solamente para Buddy System cuando hay bloques/divisiones activas
-    if (esBuddy && simulador.primer_split_hecho)
+    // Delimitador inicial solamente si la memoria esta dividida
+    if (memoria_dividida)
         printf("I ");
 
     bool arroba_impresa = false;
@@ -534,13 +544,12 @@ void imprimirMemoria(Simulador &simulador, int buddy1, int buddy2) {
         Bloque &bloque = simulador.memoria[i];
 
         // Imprimir el primer split
-        if (esBuddy &&
-            simulador.primer_split_hecho &&
+        if (memoria_dividida &&
             !arroba_impresa &&
             bloque.direccion == simulador.direccion_primer_split) {
 
             SetConsoleTextAttribute(consola, color_original);
-            printf(" @ ");
+            printf(" \033[45m @ \033[0m ");
             arroba_impresa = true;
         }
 
@@ -552,25 +561,24 @@ void imprimirMemoria(Simulador &simulador, int buddy1, int buddy2) {
             SetConsoleTextAttribute(consola, color_original);
         }
 
-        imprimirBloque(simulador, bloque);
+        imprimirBloque(simulador, bloque, esBuddy && (i == buddy1 || i == buddy2));
 
-        // Si la frontera del primer split quedó dentro de un bloque fusionado
-        if (esBuddy &&
-            simulador.primer_split_hecho &&
+        // Si la frontera del primer split quedo dentro de un bloque fusionado
+        if (memoria_dividida &&
             !arroba_impresa &&
             bloque.direccion < simulador.direccion_primer_split &&
             bloque.direccion + bloque.tamano > simulador.direccion_primer_split) {
 
             SetConsoleTextAttribute(consola, color_original);
-            printf(" @ ");
+            printf(" \033[45m @ \033[0m ");
             arroba_impresa = true;
         }
     }
 
     SetConsoleTextAttribute(consola, color_original);
 
-    // Delimitador final solamente para Buddy System cuando hay bloques/divisiones activas
-    if (esBuddy && simulador.primer_split_hecho)
+    // Delimitador final solamente si la memoria esta dividida
+    if (memoria_dividida)
         printf(" D");
 
     printf("\n");
