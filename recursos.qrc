@@ -1,0 +1,22 @@
+<RCC>
+    <qresource prefix="/">
+        <file>play.png</file>
+        <file>bd_sys.png</file>
+        <file>cuatro_mega.png</file>
+        <file>mas.png</file>
+        <file>mas_vel.png</file>
+        <file>menos.png</file>
+        <file>menos_vel.png</file>
+        <file>ocho_mega.png</file>
+        <file>pause.png</file>
+        <file>reboot.png</file>
+        <file>salir.png</file>
+        <file>un_mega.png</file>
+        <file>velocidad.png</file>
+        <file>worst.png</file>
+        <file>monito.gif</file>
+        <file>monito2.gif</file>
+        <file>fondo de carga1.png</file>
+        <file>fondo.png</file>
+    </qresource>
+</RCC>
