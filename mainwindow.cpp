@@ -10,6 +10,9 @@
 #include <QScrollBar>
 #include <QProgressBar>
 #include <QTimer>
+#include <QFontMetrics>
+#include <QRandomGenerator>
+#include <cmath>
 #include <cstdlib>
 #include <ctime>
 #include <algorithm>
@@ -122,7 +125,19 @@ MainWindow::MainWindow(QWidget *parent)
 
     // Botones principales de control
     connect(ui->btncorrer, &QPushButton::clicked, this, [this]() {
-        if (sim.ciclo_actual == 0) inicializarSimulador();
+        if (sim.ciclo_actual == 0) {
+            // No arrancar con campos vacios o en 0 (antes se cambiaban a 1 sin avisar)
+            QStringList invalidos;
+            if (ui->txtquantumsis->text().toInt() < 1) invalidos << "Quantum de sistema";
+            if (ui->txtmemoriapr->text().toInt() < 1)  invalidos << "Memoria max. de proceso";
+            if (ui->txtquantumpr->text().toInt() < 1)  invalidos << "Quantums max. de proceso";
+            if (!invalidos.isEmpty()) {
+                QMessageBox::warning(this, "Datos incompletos",
+                                     "Escribe un numero entero mayor o igual a 1 en:\n\n- " + invalidos.join("\n- "));
+                return;
+            }
+            inicializarSimulador();
+        }
         establecerControlesBloqueados(true);
         sim.salir = false;
         timer->start(sim.configuracion.retardo_ms);
@@ -191,6 +206,16 @@ void MainWindow::inicializarSimulador()
     sim.direccion_primer_split = -1;
     indice_ejecutando_actual = -1;
     indice_mostrar_pendiente = -1;
+
+    // Estado de los pasos visuales: si se reinicia a mitad de un ciclo no debe quedar nada pendiente
+    subpaso_visual = 0;
+    ultimo_id_descargado = -1;
+    direccion_ultimo_descargado = -1;
+    proceso_esta_pendiente = false;
+    hubo_ejecucion = false;
+    entro_tras_espera = false;
+    union_previsualizada = false;
+    rangos_union.clear();
 }
 
 int MainWindow::siguientePotenciaDeDos(int tamano)
@@ -202,14 +227,6 @@ int MainWindow::siguientePotenciaDeDos(int tamano)
 
 int MainWindow::generarProceso()
 {
-    // Paleta de 20 colores vibrantes/oscuros para distinguir cada proceso
-    static const QString paleta[20] = {
-        "#B71C1C", "#880E4F", "#4A148C", "#311B92", "#1A237E",
-        "#0D47A1", "#01579B", "#006064", "#004D40", "#1B5E20",
-        "#33691E", "#827717", "#F57F17", "#FF6F00", "#E65100",
-        "#BF360C", "#3E2723", "#263238", "#AD1457", "#283593"
-    };
-
     Proceso p;
     p.id = static_cast<int>(sim.procesos.size()) + 1;
     p.tamano_pedido = 1 + (rand() % sim.configuracion.tamano_maximo_proceso);
@@ -217,7 +234,7 @@ int MainWindow::generarProceso()
     p.cuanto_inicial = p.cuanto_restante;
     p.tiempo_llegada = sim.reloj;
     p.tiempo_fin = -1;
-    p.color = QColor(paleta[(p.id - 1) % 20]);
+    p.color = colorAleatorioProceso(); // color al azar (no altera los numeros de rand() de la simulacion)
 
     sim.procesos.push_back(p);
     return static_cast<int>(sim.procesos.size()) - 1;
@@ -365,13 +382,14 @@ int MainWindow::liberarMemoria(int id_proceso)
     return pos;
 }
 
-void MainWindow::atenderRoundRobin()
+// FASE 3 (Ejecucion): el primero de la cola Round Robin pasa al CPU y usa min(quantum, lo que le falta).
+// Devuelve false si no habia nadie en la cola (fase omitida).
+bool MainWindow::ejecutarEnCPU()
 {
     if (sim.cola_round_robin.empty()) {
         indice_ejecutando_actual = -1;
-        return;
+        return false;
     }
-
     int idx = sim.cola_round_robin.front();
     sim.cola_round_robin.pop_front();
     indice_ejecutando_actual = idx;
@@ -379,13 +397,21 @@ void MainWindow::atenderRoundRobin()
     int paso = std::min(sim.configuracion.cuanto_sistema, sim.procesos[idx].cuanto_restante);
     sim.procesos[idx].cuanto_restante -= paso;
     sim.reloj += paso;
+    return true;
+}
+
+// FASE 4 (Liberacion): si el proceso que se ejecuto ya termino, su bloque se vuelve hueco
+// (sin unir todavia); si aun le faltan quantums, se forma de nuevo al FINAL de la cola.
+// Devuelve false si en este ciclo no se ejecuto nadie (fase omitida).
+bool MainWindow::liberarOReencolar()
+{
+    if (!hubo_ejecucion || indice_ejecutando_actual == -1) return false;
+    int idx = indice_ejecutando_actual;
 
     if (sim.procesos[idx].cuanto_restante == 0) {
         sim.procesos[idx].tiempo_fin = sim.reloj;
         sim.procesos_atendidos++;
-        ultimo_id_descargado = sim.procesos[idx].id; // azul
-
-        // Libera el bloque sin compactar todavia para que se vea el hueco vacio antes de fusionar
+        ultimo_id_descargado = sim.procesos[idx].id;
         for (auto &b : sim.memoria) {
             if (b.id_proceso == ultimo_id_descargado) {
                 b.id_proceso = 0;
@@ -393,54 +419,139 @@ void MainWindow::atenderRoundRobin()
                 break;
             }
         }
-
     } else {
-        ultimo_id_descargado = -1;
         sim.cola_round_robin.push_back(idx);
     }
+    return true;
 }
 
+// Peor ajuste une huecos vecinos; Buddy System fusiona buddies libres. Devuelve true si unio algo.
+bool MainWindow::aplicarUnion()
+{
+    if (sim.configuracion.algoritmo == PEOR_AJUSTE) {
+        return condensarHuecos();
+    }
+    bool hubo_union = false;
+    for (int i = 0; i < static_cast<int>(sim.memoria.size()); i++) {
+        if (sim.memoria[i].id_proceso == 0) {
+            if (fusionarBuddies(i)) { hubo_union = true; i = -1; }
+        }
+    }
+    return hubo_union;
+}
 
+// FASE 5 (Condensacion) en dos pasos visuales:
+//   1) se marcan en azul TODOS los bloques que se van a juntar (todavia separados)
+//   2) se juntan y el bloque resultante queda marcado en azul
+// Devuelve 0 si no hay nada que unir (fase omitida), 1 tras el paso 1 y 2 tras el paso 2.
+int MainWindow::condensarMemoria()
+{
+    if (!union_previsualizada) {
+        rangos_union.clear();
+        if (ultimo_id_descargado == -1) return 0;
+
+        // Se prueba la union sobre la memoria y se regresa al estado anterior, solo para saber que se va a juntar
+        std::vector<Bloque> antes = sim.memoria;
+        bool hubo_union = aplicarUnion();
+        std::vector<Bloque> despues = sim.memoria;
+        sim.memoria = antes;
+
+        if (!hubo_union) {
+            ultimo_id_descargado = -1;
+            return 0;
+        }
+        // Bloques libres que no existian antes = bloques que salen de juntar varios
+        for (const Bloque &d : despues) {
+            if (d.id_proceso != 0) continue;
+            bool ya_existia = false;
+            for (const Bloque &a : antes) {
+                if (a.id_proceso == 0 && a.direccion == d.direccion && a.tamano == d.tamano) ya_existia = true;
+            }
+            if (!ya_existia) rangos_union.push_back({d.direccion, d.tamano});
+        }
+        union_previsualizada = true;
+        return 1;
+    }
+
+    aplicarUnion();
+    union_previsualizada = false;
+    ultimo_id_descargado = -1;
+    return 2;
+}
+
+// true si el bloque es un hueco que forma parte de una union (antes o despues de juntarse)
+bool MainWindow::bloqueEnUnion(const Bloque &b) const
+{
+    if (b.id_proceso != 0) return false;
+    for (const auto &r : rangos_union) {
+        if (b.direccion >= r.first && b.direccion + b.tamano <= r.first + r.second) return true;
+    }
+    return false;
+}
+
+// Cada tick del timer ejecuta UNA fase del ciclo:
+//   0 Crear proceso -> 1 Colocacion -> 2 Ejecucion -> 3 Liberacion -> 4 Condensacion
+// Una fase que SI se hace se marca con borde azul y dura el tiempo normal del paso.
+// Una fase que se OMITE se marca con letra roja y dura solo un instante.
 void MainWindow::ejecutarCiclo()
 {
-    if (subpaso_visual == 0) {
+    const int fase = subpaso_visual;
+    bool omitida = false;
+    bool avanzar = true; // la Condensacion se queda un paso extra para mostrar los bloques antes de unirlos
+
+    switch (fase) {
+    case 0: // CREAR PROCESO
         sim.ciclo_actual++;
+        hubo_ejecucion = false;
+        entro_tras_espera = false;
+        rangos_union.clear();
+        indice_ejecutando_actual = -1; // nuevo ciclo: todavia nadie esta en el CPU
         if (sim.indice_en_espera == -1) {
             sim.indice_en_espera = generarProceso();
+            proceso_esta_pendiente = false;
+        } else {
+            omitida = true; // no se crea otro: el pendiente sigue esperando entrar
         }
         indice_mostrar_pendiente = sim.indice_en_espera;
+        break;
 
+    case 1: // COLOCACION (memoria + cola de Round Robin)
         if (colocarEnMemoria(sim.indice_en_espera)) {
             sim.indice_en_espera = -1;
+            entro_tras_espera = proceso_esta_pendiente; // estaba pendiente y por fin entro -> verde
             proceso_esta_pendiente = false;
         } else {
             proceso_esta_pendiente = true;
+            omitida = true; // no cupo
         }
-        subpaso_visual = 1;
-        actualizar_Interfaz();
-        return;
+        break;
+
+    case 2: // EJECUCION
+        hubo_ejecucion = ejecutarEnCPU();
+        omitida = !hubo_ejecucion;
+        break;
+
+    case 3: // LIBERACION (o regreso al final de la cola)
+        omitida = !liberarOReencolar();
+        break;
+
+    case 4: // CONDENSACION / FUSION
+        indice_ejecutando_actual = -1; // el CPU ya quedo vacio: solo se ocupa en Ejecucion y Liberar/encolar
+        {
+            int resultado = condensarMemoria();
+            omitida = (resultado == 0);
+            avanzar = (resultado != 1); // tras mostrar los bloques a unir, el siguiente tick los une
+        }
+        break;
     }
 
-    if (subpaso_visual == 1) {
-        atenderRoundRobin();
-        subpaso_visual = (ultimo_id_descargado != -1) ? 2 : 0;
-        actualizar_Interfaz();
-        return;
-    }
+    subpaso_visual = avanzar ? (fase + 1) % 5 : fase;
+    actualizar_Interfaz();
 
-    if (subpaso_visual == 2) {
-        if (sim.configuracion.algoritmo == PEOR_AJUSTE) {
-            condensarHuecos();
-        } else {
-            for (int i = 0; i < static_cast<int>(sim.memoria.size()); i++) {
-                if (sim.memoria[i].id_proceso == 0) {
-                    if (fusionarBuddies(i)) i = -1;
-                }
-            }
-        }
-        ultimo_id_descargado = -1;
-        subpaso_visual = 0;
-        actualizar_Interfaz();
+    // La fase omitida solo se ve un instante; la que se hace dura el paso completo
+    if (timer->isActive()) {
+        timer->setInterval(omitida ? std::max(150, sim.configuracion.retardo_ms / 3)
+                                   : sim.configuracion.retardo_ms);
     }
 }
 
@@ -482,7 +593,7 @@ void MainWindow::dibujar_ColaRR()
         QLabel *texto = new QLabel(QString("[%1, %2 KB, %3 q]")
                                        .arg(p.id).arg(p.tamano_pedido).arg(p.cuanto_restante));
         texto->setAlignment(Qt::AlignCenter);
-        texto->setStyleSheet("color: white; font-size: 15px; font-weight: bold; background: transparent; border: none;");
+        texto->setStyleSheet("color: white; font-size: 18px; font-weight: bold; background: transparent; border: none;"); // antes 15px
         fila->addWidget(texto);
 
         layout->addWidget(tarjeta);
@@ -503,12 +614,28 @@ void MainWindow::dibujar_Memoria()
     layout->setSpacing(4);
     layout->setContentsMargins(6, 6, 6, 6);
 
-    int area_base = std::max(300, ui->scrollMmemoria->height() - 20);
+    // ESCALA FIJA (no cambia durante la simulacion porque depende solo de la configuracion):
+    //  - El proceso mas grande posible (tamano maximo de proceso) mide LA MITAD del panel,
+    //    es decir, un panel completo = 2 x tamano maximo de proceso (en KB).
+    //  - Tope: toda la memoria mide como maximo 16 paneles de scroll (un panel >= memoria / 16).
+    //  - Si la memoria entera cabe en un panel, ocupa el panel completo.
+    //  - Ningun bloque mide menos de ALTO_MINIMO px para que su texto se lea.
+    QWidget *vista = ui->scrollMmemoria->viewport();
+    const int margen = 6;
+    const int ALTO_MINIMO = 26;
+    const int total_kb = sim.configuracion.memoria_total_kb;
+    const int alto_panel = std::max(1, vista->height() - 2 * margen);
+
+    double kb_por_panel = std::max(2.0 * sim.configuracion.tamano_maximo_proceso, total_kb / 16.0);
+    kb_por_panel = std::min(kb_por_panel, static_cast<double>(total_kb));
+    const double px_por_kb = alto_panel / kb_por_panel;
+    const bool habra_scroll = kb_por_panel < total_kb;
+    const int ancho_texto = vista->width() - 2 * margen - 8 - 6
+                            - (habra_scroll ? ui->scrollMmemoria->verticalScrollBar()->sizeHint().width() : 0);
 
     for (const Bloque &b : sim.memoria) {
         QFrame *bloque_ui = new QFrame();
-        // Altura proporcional al tamanio en KB (minimo 34 px para que siempre se lea bien)
-        int alto = std::max(34, (b.tamano * area_base) / sim.configuracion.memoria_total_kb);
+        int alto = std::max(ALTO_MINIMO, static_cast<int>(std::llround(b.tamano * px_por_kb)));
         bloque_ui->setFixedHeight(alto);
 
         QString color_fondo = "#2C2F36"; // Gris oscuro para los huecos libres
@@ -524,11 +651,18 @@ void MainWindow::dibujar_Memoria()
             estilo_borde = "4px solid #00E5FF"; // Mismo borde azul neon
             estado_extra = "  [LIBERANDO]";
         }
+        // Condensacion / fusion: el bloque que se libero se queda en AZUL; los huecos vecinos que se le
+        // van a juntar y el bloque que resulta de la union van en AMARILLO
+        const bool es_el_liberado = (ultimo_id_descargado != -1 && b.direccion == direccion_ultimo_descargado);
+        if (bloqueEnUnion(b) && !es_el_liberado) {
+            estilo_borde = "4px solid #FFD600";
+        }
 
 
         bloque_ui->setStyleSheet(QString("background-color: %1; border-radius: 6px; border: %2;").arg(color_fondo, estilo_borde));
 
         QHBoxLayout *fila = new QHBoxLayout(bloque_ui);
+        fila->setContentsMargins(4, 0, 4, 0); // sin margen vertical: el texto ya no se corta en bloques chicos
         QString etiqueta = QString("[%1, %2 KB, %3]%4").arg(b.id_proceso).arg(b.tamano).arg(cuanto_mostrar).arg(estado_extra);
 
         // Marca @ del primer split en Buddy System (como en tu codigo original)
@@ -538,7 +672,21 @@ void MainWindow::dibujar_Memoria()
 
         QLabel *texto = new QLabel(etiqueta);
         texto->setAlignment(Qt::AlignCenter);
-        texto->setStyleSheet("color: white; font-size: 15px; font-weight: bold; background: transparent; border: none;");
+        // Letra de 15 px como antes; solo se reduce si el texto no cabe en el ancho o el alto del bloque
+        QFont fuente = texto->font();
+        fuente.setBold(true);
+        int px = std::max(9, std::min(15, alto - 8));
+        for (; px > 9; px--) {
+            fuente.setPixelSize(px);
+            if (QFontMetrics(fuente).horizontalAdvance(etiqueta) <= ancho_texto) break;
+        }
+        texto->setStyleSheet(QString("color: white; font-size: %1px; font-weight: bold; background: transparent; border: none;").arg(px));
+        // En bloques mas altos que el panel (ej. el hueco enorme), la etiqueta va arriba para que se vea
+        // en cuanto empieza el bloque; centrada quedaria perdida a la mitad del scroll.
+        if (alto > vista->height()) {
+            texto->setAlignment(Qt::AlignHCenter | Qt::AlignTop);
+            fila->setContentsMargins(4, 8, 4, 0);
+        }
         fila->addWidget(texto);
 
         layout->addWidget(bloque_ui);
@@ -561,6 +709,10 @@ void MainWindow::actualizar_Interfaz()
         if (proceso_esta_pendiente) {
             ui->framePendiente->setStyleSheet(QString("#framePendiente { background-color: %1; border: 5px solid #FF1744; border-radius: 10px; }").arg(p.color.name()));
             ui->lblPendTextoFijoq->setText("PENDIENTE\nQuantums:");
+        } else if (entro_tras_espera) {
+            // Estaba pendiente y por fin entro a memoria: borde verde neon
+            ui->framePendiente->setStyleSheet(QString("#framePendiente { background-color: %1; border: 5px solid #00E676; border-radius: 10px; }").arg(p.color.name()));
+            ui->lblPendTextoFijoq->setText("ENTRÓ\nQuantums:");
         } else {
             ui->framePendiente->setStyleSheet(QString("#framePendiente { background-color: %1; border: none; border-radius: 10px; }").arg(p.color.name()));
             ui->lblPendTextoFijoq->setText("Total de\nQuantums:");
@@ -579,7 +731,8 @@ void MainWindow::actualizar_Interfaz()
     // Tarjeta de Proceso en Ejecución (borde azul neón cuando termina y se descarga)
     if (indice_ejecutando_actual != -1) {
         const Proceso &p = sim.procesos[indice_ejecutando_actual];
-        if (p.cuanto_restante == 0) {
+        // "-descargando-" solo durante la fase Liberar (subpaso_visual == 4 = la fase que acaba de mostrarse fue Liberar)
+        if (p.cuanto_restante == 0 && subpaso_visual == 4 && ultimo_id_descargado == p.id) {
             ui->frameEjecucion->setStyleSheet(QString("#frameEjecucion { background-color: %1; border: 5px solid #00E5FF; border-radius: 10px; }").arg(p.color.name()));
             ui->lblprocesoej->setText(QString("P%1 -descargando-").arg(p.id));
         } else {
@@ -606,8 +759,9 @@ void MainWindow::actualizar_Interfaz()
             mem_usada += b.tamano;
         }
     }
-    int porcentaje = (sim.configuracion.memoria_total_kb > 0)
-                         ? (mem_usada * 100) / sim.configuracion.memoria_total_kb : 0;
+    // Porcentaje con 1 decimal (antes era division entera: 5 KB de 1024 salia "0 %")
+    double porcentaje = (sim.configuracion.memoria_total_kb > 0)
+                            ? (mem_usada * 100.0) / sim.configuracion.memoria_total_kb : 0.0;
 
     long long suma_tiempos = 0;
     for (const auto &p : sim.procesos) {
@@ -616,12 +770,27 @@ void MainWindow::actualizar_Interfaz()
     double promedio = (sim.procesos_atendidos > 0) ? (double)suma_tiempos / sim.procesos_atendidos : 0.0;
 
     ui->label->setText(QString("%1 KB").arg(sim.configuracion.memoria_total_kb));
-    ui->lblusoporcentaje->setText(QString("%1 %").arg(porcentaje));
+    ui->lblusoporcentaje->setText(QString("%1 %").arg(qRound(porcentaje))); // entero redondeado
     ui->labelmemorialibre->setText(QString("%1 KB").arg(mem_libre));
     ui->lblhuecos->setText(QString::number(huecos));
     ui->labelhuecosgrandes->setText(QString("%1 KB").arg(hueco_max));
     ui->lblpratendidos->setText(QString::number(sim.procesos_atendidos));
-    ui->lbltiempoatencion->setText(QString("%1 q").arg(promedio, 0, 'f', 1));
+    // 2 decimales, igual que la version de terminal y que el resumen final al SALIR
+    ui->lbltiempoatencion->setText(QString("%1 q").arg(promedio, 0, 'f', 2));
+    {
+        // Letra de 40 px como en el diseno; si el numero crece y ya no cabe, se va haciendo mas chica
+        const QString texto_tiempo = ui->lbltiempoatencion->text();
+        const int ancho_disponible = ui->lbltiempoatencion->width() - 6;
+        QFont fuente = ui->lbltiempoatencion->font();
+        fuente.setBold(true);
+        int px = 40;
+        for (; px > 12; px--) {
+            fuente.setPixelSize(px);
+            if (QFontMetrics(fuente).horizontalAdvance(texto_tiempo) <= ancho_disponible) break;
+        }
+        ui->lbltiempoatencion->setStyleSheet(
+            QString("color: white; font-size: %1px; font-weight: bold; background: transparent;").arg(px));
+    }
     ui->lblexistentes->setText(QString::number(sim.procesos.size()));
 
     dibujar_ColaRR();
@@ -705,4 +874,29 @@ void MainWindow::establecerControlesBloqueados(bool bloquear)
     ui->txtquantumpr->setEnabled(activo);
     ui->btnmascuantumspr->setEnabled(activo);
     ui->btnmenoscuantumspr->setEnabled(activo);
+}
+
+// Color de cada proceso nuevo: se elige AL AZAR de la paleta, sin repetir ninguno de los
+// ultimos 6 colores usados, para que procesos consecutivos se distingan bien.
+// Usa QRandomGenerator (independiente de rand()), asi los tamanos y cuantos generados
+// siguen siendo exactamente los mismos que en la version de terminal.
+QColor MainWindow::colorAleatorioProceso()
+{
+    static const QString paleta[20] = {
+        "#B71C1C", "#880E4F", "#4A148C", "#311B92", "#1A237E",
+        "#0D47A1", "#01579B", "#006064", "#004D40", "#1B5E20",
+        "#33691E", "#827717", "#F9A825", "#00ACC1", "#E65100",
+        "#EC407A", "#3E2723", "#7CB342", "#AD1457", "#283593"
+    };
+    // Cambiados para que no se confundan: 3 naranjas casi iguales (#F57F17, #FF6F00, #BF360C)
+    // -> amarillo #F9A825, turquesa #00ACC1, rosa #EC407A; y el gris #263238 (igual a los huecos)
+    // -> verde lima #7CB342.
+    static std::deque<int> recientes;
+    int indice;
+    do {
+        indice = QRandomGenerator::global()->bounded(20);
+    } while (std::find(recientes.begin(), recientes.end(), indice) != recientes.end());
+    recientes.push_back(indice);
+    if (recientes.size() > 6) recientes.pop_front();
+    return QColor(paleta[indice]);
 }

@@ -83,12 +83,21 @@ private:
     int subpaso_visual = 0;
     int ultimo_id_descargado = -1;
     int direccion_ultimo_descargado = -1;
+    bool hubo_ejecucion = false; // true si en la fase de Ejecucion de este ciclo un proceso uso el CPU
     void establecerControlesBloqueados(bool bloquear);
 
 
     void inicializarSimulador();
     void ejecutarCiclo();
-    void atenderRoundRobin();
+    bool ejecutarEnCPU();
+    bool liberarOReencolar();
+    QColor colorAleatorioProceso();
+    bool aplicarUnion();
+    int condensarMemoria();
+    bool bloqueEnUnion(const Bloque &b) const;
+    bool entro_tras_espera = false;    // el pendiente por fin entro (tarjeta en verde)
+    bool union_previsualizada = false; // Condensacion: ya se mostraron los bloques que se van a unir
+    std::vector<std::pair<int, int>> rangos_union; // (direccion, tamano) de cada bloque que resulta de unir
     int generarProceso();
     bool colocarEnMemoria( int indice_proceso);
     bool asignarPeorAjuste( Proceso &proceso);
